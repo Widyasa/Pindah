@@ -4,37 +4,58 @@ import Carbon
 import ServiceManagement
 
 private struct CutClipboard {
+    enum PasteAction {
+        case passThrough, move, suppress
+    }
+
     private(set) var awaitingCopyFrom: Int?
-    private(set) var readyAt: Int?
+    private var fileCut: (generation: Int, canMove: Bool)?
+
+    var readyAt: Int? {
+        guard let fileCut, fileCut.canMove else { return nil }
+        return fileCut.generation
+    }
+
+    var isTrackingPaste: Bool { awaitingCopyFrom != nil || fileCut != nil }
 
     mutating func beginCopy(at generation: Int) {
+        cancel()
         awaitingCopyFrom = generation
-        readyAt = nil
     }
 
     mutating func observeCopy(at generation: Int, containsFiles: Bool) {
         guard let previous = awaitingCopyFrom, generation != previous else { return }
         awaitingCopyFrom = nil
-        if containsFiles { readyAt = generation }
+        fileCut = containsFiles ? (generation, true) : nil
     }
 
-    mutating func consumeMove(at generation: Int) -> Bool {
-        let shouldMove = readyAt == generation
-        self = CutClipboard()
-        return shouldMove
+    mutating func cancel() {
+        awaitingCopyFrom = nil
+        fileCut?.canMove = false
+    }
+
+    mutating func takePasteAction(at generation: Int) -> PasteAction {
+        guard let fileCut, fileCut.generation == generation else {
+            self = CutClipboard()
+            return .passThrough
+        }
+        cancel()
+        return fileCut.canMove ? .move : .suppress
     }
 }
 
-private struct Remap {
-    let keyCode: Int64
-    var addOption = false
+private enum KeyOverride {
+    case remap(keyCode: Int64, addOption: Bool = false)
+    case suppress
 
-    func apply(to event: CGEvent) {
+    func apply(to event: CGEvent) -> Unmanaged<CGEvent>? {
+        guard case let .remap(keyCode, addOption) = self else { return nil }
         event.setIntegerValueField(.keyboardEventKeycode, value: keyCode)
         // An explicit Unicode payload would override the remapped virtual key.
         var empty: UniChar = 0
         event.keyboardSetUnicodeString(stringLength: 0, unicodeString: &empty)
         if addOption { event.flags.insert(.maskAlternate) }
+        return Unmanaged.passUnretained(event)
     }
 }
 
@@ -53,7 +74,7 @@ private final class Pindah: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var appearanceTimer: Timer?
     private var appearance: CutAppearance?
     private var clipboard = CutClipboard()
-    private var remappedKeys: [Int64: Remap] = [:]
+    private var overriddenKeys: [Int64: KeyOverride] = [:]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu()
@@ -122,7 +143,7 @@ private final class Pindah: NSObject, NSApplicationDelegate, NSMenuDelegate {
             CFMachPortInvalidate(tap)
             self.tap = nil
             resetCut()
-            remappedKeys.removeAll()
+            overriddenKeys.removeAll()
         }
 
         let active = tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false
@@ -156,7 +177,7 @@ private final class Pindah: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let unchanged = Unmanaged.passUnretained(event)
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             resetCut()
-            remappedKeys.removeAll()
+            overriddenKeys.removeAll()
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return unchanged
         }
@@ -170,17 +191,18 @@ private final class Pindah: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         if type == .keyUp {
-            remappedKeys.removeValue(forKey: keyCode)?.apply(to: event)
-            return unchanged
+            guard let override = overriddenKeys.removeValue(forKey: keyCode) else { return unchanged }
+            return override.apply(to: event)
         }
         if event.getIntegerValueField(.keyboardEventAutorepeat) != 0 {
-            return remappedKeys[keyCode] == nil ? unchanged : nil
+            return overriddenKeys[keyCode] == nil ? unchanged : nil
         }
-        remappedKeys.removeValue(forKey: keyCode)
+        overriddenKeys.removeValue(forKey: keyCode)
 
         let modifiers: CGEventFlags = [.maskCommand, .maskShift, .maskAlternate, .maskControl, .maskSecondaryFn]
         if keyCode == kVK_Escape, event.flags.intersection(modifiers).isEmpty,
            NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder" {
+            observeCopy()
             resetCut()
         }
         guard event.flags.intersection(modifiers) == .maskCommand,
@@ -190,7 +212,7 @@ private final class Pindah: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if key == "c" || key == "x" { resetCut() }
         guard key != "c",
-              key == "x" || clipboard.readyAt != nil || clipboard.awaitingCopyFrom != nil,
+              key == "x" || clipboard.isTrackingPaste,
               let front = NSWorkspace.shared.frontmostApplication,
               front.bundleIdentifier == "com.apple.finder"
         else { return unchanged }
@@ -199,22 +221,24 @@ private final class Pindah: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard (target == 0 || target == front.processIdentifier), finderFileContext(pid: front.processIdentifier)
         else { return unchanged }
 
-        let remap: Remap
+        let override: KeyOverride
         if key == "x" {
             guard let copyKey = copyKeyCode() else { return unchanged }
             beginCopy()
-            remap = Remap(keyCode: copyKey)
+            override = .remap(keyCode: copyKey)
         } else {
             observeCopy()
-            let shouldMove = clipboard.consumeMove(at: NSPasteboard.general.changeCount)
+            let action = clipboard.takePasteAction(at: NSPasteboard.general.changeCount)
             resetCut()
-            guard shouldMove else { return unchanged }
-            remap = Remap(keyCode: keyCode, addOption: true)
+            switch action {
+            case .move: override = .remap(keyCode: keyCode, addOption: true)
+            case .suppress: override = .suppress
+            case .passThrough: return unchanged
+            }
         }
 
-        remappedKeys[keyCode] = remap
-        remap.apply(to: event)
-        return unchanged
+        overriddenKeys[keyCode] = override
+        return override.apply(to: event)
     }
 
     private func beginCopy() {
@@ -268,7 +292,7 @@ private final class Pindah: NSObject, NSApplicationDelegate, NSMenuDelegate {
         appearanceTimer?.invalidate()
         appearance?.hide()
         appearance = nil
-        clipboard = CutClipboard()
+        clipboard.cancel()
     }
 }
 
@@ -311,34 +335,45 @@ private func copyKeyCode() -> Int64? {
 
 private func selfTest() {
     var clipboard = CutClipboard()
-    precondition(!clipboard.consumeMove(at: 10))
+    precondition(clipboard.takePasteAction(at: 10) == .passThrough)
 
     clipboard.beginCopy(at: 10)
     clipboard.observeCopy(at: 10, containsFiles: true)
-    precondition(!clipboard.consumeMove(at: 10))
+    precondition(clipboard.takePasteAction(at: 10) == .passThrough)
 
     clipboard.beginCopy(at: 10)
     clipboard.observeCopy(at: 11, containsFiles: false)
-    precondition(!clipboard.consumeMove(at: 11))
+    precondition(clipboard.takePasteAction(at: 11) == .passThrough)
 
     clipboard.beginCopy(at: 11)
     clipboard.observeCopy(at: 12, containsFiles: true)
-    precondition(!clipboard.consumeMove(at: 13))
+    precondition(clipboard.takePasteAction(at: 13) == .passThrough)
 
     clipboard.beginCopy(at: 13)
     clipboard.observeCopy(at: 14, containsFiles: true)
-    precondition(clipboard.consumeMove(at: 14))
-    precondition(!clipboard.consumeMove(at: 14))
+    precondition(clipboard.takePasteAction(at: 14) == .move)
+    precondition(clipboard.takePasteAction(at: 14) == .suppress)
+    precondition(clipboard.takePasteAction(at: 15) == .passThrough)
+
+    clipboard.beginCopy(at: 15)
+    clipboard.observeCopy(at: 16, containsFiles: true)
+    clipboard.cancel()
+    precondition(clipboard.readyAt == nil)
+    precondition(clipboard.takePasteAction(at: 16) == .suppress)
+    clipboard.beginCopy(at: 16)
+    clipboard.observeCopy(at: 17, containsFiles: true)
+    precondition(clipboard.takePasteAction(at: 17) == .move)
 
     let paste = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true)!
     paste.flags = .maskCommand
-    Remap(keyCode: Int64(kVK_ANSI_V), addOption: true).apply(to: paste)
+    precondition(KeyOverride.suppress.apply(to: paste) == nil)
+    _ = KeyOverride.remap(keyCode: Int64(kVK_ANSI_V), addOption: true).apply(to: paste)
     precondition(paste.flags == [.maskCommand, .maskAlternate])
     let cut = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_X), keyDown: true)!
     cut.flags = .maskCommand
     var originalCharacter: UniChar = 120
     cut.keyboardSetUnicodeString(stringLength: 1, unicodeString: &originalCharacter)
-    Remap(keyCode: Int64(kVK_ANSI_C)).apply(to: cut)
+    _ = KeyOverride.remap(keyCode: Int64(kVK_ANSI_C)).apply(to: cut)
     precondition(cut.getIntegerValueField(.keyboardEventKeycode) == Int64(kVK_ANSI_C))
     var remainingCharacters = 0
     cut.keyboardGetUnicodeString(maxStringLength: 0, actualStringLength: &remainingCharacters, unicodeString: nil)

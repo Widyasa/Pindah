@@ -13,7 +13,7 @@ Pindah mendukung macOS 13 ke atas pada Apple Silicon dan Intel. Build rilis dita
 
 ## Pakai
 
-Pilih file di Finder dan tekan **⌘X**. Ikon atau nama item di jendela Finder meredup selama cut aktif. Buka folder tujuan dan tekan **⌘V**. Tekan **Esc** di Finder untuk membatalkan. Menyalin item lain juga mengakhiri cut.
+Pilih file di Finder dan tekan **⌘X**. Ikon atau nama item di jendela Finder meredup selama cut aktif. Buka folder tujuan dan tekan **⌘V** sekali. Untuk membatalkan dan menghapus tanda abu-abu sebelum memindahkan file, tekan **Esc** di Finder. **⌘C** tetap bisa digunakan untuk menyalin file dan menempelkannya berulang kali.
 
 Finder menjalankan pemindahan lewat perintah bawaan **Move Item Here**, termasuk saat perlu menanyakan apa yang harus dilakukan jika nama file bentrok.
 
